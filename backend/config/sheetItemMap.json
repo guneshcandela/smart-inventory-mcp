@@ -1,0 +1,23 @@
+{
+  "_comment": "Links an item of the planning sheet (e.g. 'Sep 2026') to its row in the stock sheet (Sheet1), written as 'Category|Name' exactly as in the stock sheet. null = the item has no row in the stock sheet. Items with the same name in both sheets are linked automatically and need no entry here.",
+  "CT527 Nuvo System": "CT523c|CT527",
+  "CT523c Axiomtek chassis - Green": "CT523c|Chassis Green",
+  "CT523c Axiomtek chassis - Grey (used)": "CT523c|Chassis Grey",
+  "CT521b Noah2 chassis": "CT521b/Noah2/CT521c/Noah5|Chasis",
+  "CT521c Noah5 chassis": "CT521b/Noah2/CT521c/Noah5|Noah5 Chassis",
+  "Adtran APs (CT521-at7-ext)": "Adtran AT7-ext|At7-ext Chassis",
+  "10 Gig Port-Copper": "CT523c|10 Gig Port",
+  "BE200 Radios": "Radios|BE200NGWG.NV",
+  "MTK 7915 4X4 Radios": "Radios|MTK 4X4 (AW7915-NP1)",
+  "MTK 7922": "Radios|MT7922A",
+  "Gen3-8x BE200 Alftel boards": "Boards|Gen3-8x Alftel boards",
+  "MTK7996 Alftel boards": "Boards|7996 Alftel boards",
+  "CT714b Attenuators(4 port) - Adaura": "Attenuators|CT714b Attenuators",
+  "CT718 Attenuators(8 port) - Adaura": null,
+  "CT714c Attenuators(4-port) - Adaura": null,
+  "CT718c-at Attenuators (8-port) - ATxTel": "Attenuators|CT718 Attenuators - Atxtel - 8 channel",
+  "CT714c-at Attenuators (4-port) - ATxTel": "Attenuators|CT714c Attenuators - Atxtel - 4 channel",
+  "USB 07 Port Hubs": "USB Hubs|USB 07 Port Hubs (Anker)",
+  "Balck Small (ECA-0820-33-02)": "Pigtails|Black Small (ECA-0820-33-02)",
+  "Alftel Pigtails": null
+}

@@ -1,0 +1,17 @@
+{
+  "_comment": "Maps each item of the demand roll-up table (under 'Probable upcoming orders') to the stock row(s) it draws from. Value = case-insensitive regex on the stock row's Name, or null when there is no stock row. Items not listed here are matched automatically when exactly one stock row contains all of their words.",
+  "CT523c": "^CT523c Axiomtek chassis - Green",
+  "BE200": "^BE200 Radios",
+  "MTK7996": null,
+  "AT7 Chassis": "at7",
+  "10G": "^10 Gig Port",
+  "8x1": "^Splitters 1X8",
+  "4x1": "^Splitters 1X4",
+  "2x1": "^Splitters 1X2",
+  "Directional antennas": "^Directional Antennas",
+  "Gen3 8x BE200 Alf board": "^Gen3-8x BE200 Alftel",
+  "Gen3 MTK7996 Alf board": "^MTK7996 Alftel",
+  "CT714b": "^CT714b Attenuators",
+  "CT714c": "^CT714c Attenuators",
+  "CT718": "^CT718 Attenuators"
+}

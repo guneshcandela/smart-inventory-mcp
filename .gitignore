@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.env
+atlas-credentials.env
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+npm-debug.log*

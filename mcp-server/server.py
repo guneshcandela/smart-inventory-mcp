@@ -12,7 +12,8 @@ Endpoints
 ---------
   POST/GET  /mcp              MCP Streamable HTTP transport  (Claude Web / Mobile / Desktop / Code)
   GET       /sse              MCP legacy SSE transport       (+ POST /messages/?session_id=...)
-  POST      /api/mcp-query    HTTPS bridge for Employee PCs: plain-English prompt -> MCP tools -> answer
+  POST      /api/mcp-query    HTTPS bridge for the Engineer portal: plain-English prompt -> Claude + MCP tools ->
+                              { answer, highlights (stat boxes), points, table, devices (detail cards), followUps }
   GET       /api/tools        List the read-only MCP tools (browser friendly)
   POST      /api/tools/call   Invoke one read-only MCP tool over plain HTTPS JSON
   GET       /health           Unauthenticated health check
@@ -45,6 +46,8 @@ import uvicorn
 from dotenv import load_dotenv
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
+from fastmcp.server.middleware import Middleware as McpMiddleware
+from fastmcp.tools.base import ToolResult
 from pydantic import Field
 from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
@@ -83,13 +86,16 @@ MCP_API_TOKEN = os.getenv("MCP_API_TOKEN", "").strip()
 MCP_HOST = os.getenv("MCP_HOST", "0.0.0.0")
 MCP_PORT = int(os.getenv("MCP_PORT", "8000"))
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "").strip()
-ANTHROPIC_MODEL = os.getenv("ANTHROPIC_MODEL", "").strip() or "claude-opus-5-5"
+# Claude model for the Engineer portal answers. Sonnet 5.5 = strong reasoning, fast, moderate cost.
+ANTHROPIC_MODEL = os.getenv("ANTHROPIC_MODEL", "").strip() or "claude-sonnet-5-5"
 # low | medium | high | xhigh | max (blank = model default). Higher = more careful reasoning, slower, costlier.
 ANTHROPIC_EFFORT = os.getenv("ANTHROPIC_EFFORT", "medium").strip().lower()
 CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", "*").split(",") if o.strip()] or ["*"]
 ALLOW_QUERY_TOKEN = _env_bool("ALLOW_QUERY_TOKEN", True)
 BACKEND_VERIFY_TLS = _env_bool("BACKEND_VERIFY_TLS", True)
 MCP_STATELESS_HTTP = _env_bool("MCP_STATELESS_HTTP", False)
+# Public HTTPS address of this server (Cloudflare Tunnel / Tailscale Funnel), shown on the portal's "Connect Claude" page.
+MCP_PUBLIC_URL = os.getenv("MCP_PUBLIC_URL", "").strip().rstrip("/")
 SSL_KEYFILE = os.getenv("SSL_KEYFILE", "").strip() or None
 SSL_CERTFILE = os.getenv("SSL_CERTFILE", "").strip() or None
 LOG_LEVEL = os.getenv("LOG_LEVEL", "info").lower()
@@ -186,6 +192,8 @@ mcp = FastMCP(
         "flags where the stock table under-counts order demand), get_stock_trends (usage between stock counts, projected "
         "run-out vs lead time, out-of-stock, items not recounted) and get_data_quality_issues. Prefer these analysis "
         "tools and compute from their numbers rather than listing raw rows. "
+        "get_stock_movements is the kiosk's take-out register: who took what, when, and for which customer order, "
+        "internal order or reason - use it for 'what was taken for <order>' or 'who took <item>'. "
         "'In stock' means quantity with status 'available'. These tools cannot change stock: "
         "stock changes are made at the Raspberry Pi kiosk in the inventory room."
     ),
@@ -204,6 +212,7 @@ READ_ONLY_TOOLS = {
     "get_data_quality_issues",
     "get_stock_trends",
     "get_item_catalog",
+    "get_stock_movements",
 }
 STATUS_HELP = "available, in_use, deployed, reserved, maintenance, faulty or retired"
 
@@ -403,13 +412,41 @@ async def get_item_catalog() -> dict[str, Any]:
     return await backend_get("/api/mcp/catalog")
 
 
+@mcp.tool(
+    name="get_stock_movements",
+    title="Take-out register",
+    annotations=READ_ONLY,
+    description=(
+        "The inventory room's take-out register (recorded at the kiosk, replaces the paper log): who took items out or "
+        "returned them, when, how many, and for which customer order / internal order / reason. Returns totals, a "
+        "breakdown per order (items and people), per item and per person, plus the latest entries. Use it for "
+        "'what was taken for the Ericsson order', 'who took AX200 radios this week', 'what did Ravi collect', "
+        "'how many BE200 went to internal orders this month'. New-stock deliveries logged at the kiosk are counted "
+        "separately (totals.deliveries / unitsReceived, entry type 'new stock'), not as returns. Filters are optional "
+        "and combine with AND."
+    ),
+)
+async def get_stock_movements(
+    order: Annotated[str | None, Field(description="Order / customer text, e.g. 'Ericsson' or 'PO-4471'")] = None,
+    search: Annotated[str | None, Field(description="Item text, e.g. 'AX200' or 'attenuator'")] = None,
+    person: Annotated[str | None, Field(description="Who took it, e.g. 'Ravi'")] = None,
+    reason: Annotated[str | None, Field(description="Reason, e.g. 'Customer order', 'Internal order', 'R&D / testing', 'Repair / RMA', 'Demo / event'")] = None,
+    days: Annotated[int, Field(description="Look-back period in days (1-3650)", ge=1, le=3650)] = 30,
+    action: Annotated[str, Field(description="'take_out', 'return' (anything coming back in, incl. new stock) or 'all'")] = "all",
+) -> dict[str, Any]:
+    return await backend_get(
+        "/api/mcp/movements",
+        {"order": order, "search": search, "person": person, "reason": reason, "days": days, "action": action, "limit": 40},
+    )
+
+
 async def invoke_tool(name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
     """Runs a registered MCP tool through FastMCP (same code path as an MCP tools/call)."""
     if name not in READ_ONLY_TOOLS:
         return {"error": f"Unknown tool '{name}'"}
     args = {k: v for k, v in (arguments or {}).items() if v is not None and v != ""}
     try:
-        result = await mcp.call_tool(name, args)
+        result = await mcp.call_tool(name, args, run_middleware=False)  # full data; Claude-bound copies are slimmed later
     except ToolError as exc:
         return {"error": str(exc)}
     except Exception as exc:  # validation errors, unexpected failures
@@ -834,6 +871,29 @@ def format_trends(out: dict[str, Any], subject: str | None) -> str:
     return head + ("\n" + "\n".join(rows) if rows else "")
 
 
+def format_movements(out: dict[str, Any]) -> str:
+    if out.get("error"):
+        return f"Sorry, I couldn't read the take-out register: {out['error']}"
+    t = out.get("totals") or {}
+    days = (out.get("period") or {}).get("days", 30)
+    if not (t.get("takeOuts") or t.get("returns") or t.get("deliveries")):
+        return f"No take-outs or returns were recorded at the kiosk in the last {days} days for that."
+    received = f", {t['unitsReceived']} received as new stock" if t.get("unitsReceived") else ""
+    head = (
+        f"**{t.get('unitsOut', 0)}** units were taken out in **{t.get('takeOuts', 0)}** take-outs over the last {days} days"
+        f" ({t.get('unitsReturned', 0)} returned{received}) by {t.get('people', 0)} people."
+    )
+    rows = []
+    for o in (out.get("byOrder") or [])[:6]:
+        items = ", ".join(f"{i['unitsOut']} × {i['deviceName']}" for i in o.get("items", [])[:4] if i.get("unitsOut"))
+        who = f" · {', '.join(o.get('people') or [])}" if o.get("people") else ""
+        label = o["order"] + (f" ({o['reason']})" if o.get("reason") and o.get("reason") != o["order"] else "")
+        if not items and o.get("unitsReceived"):
+            items = "received " + ", ".join(f"{i['unitsReceived']} × {i['deviceName']}" for i in o.get("items", [])[:4] if i.get("unitsReceived"))
+        rows.append(f"• {label} — {items or 'returns only'}{who}")
+    return head + ("\n" + "\n".join(rows) if rows else "")
+
+
 HELP_TEXT = (
     "I answer read-only questions about the live inventory. Try:\n"
     "• What is running out? / How fast are we using pigtails?\n"
@@ -844,6 +904,7 @@ HELP_TEXT = (
     "• Any data quality issues in the sheet?\n"
     "• Show low stock items\n"
     "• Give me an inventory summary\n"
+    "• What was taken out for the Ericsson order?\n"
     "Stock changes are made at the Raspberry Pi kiosk in the inventory room."
 )
 
@@ -923,6 +984,12 @@ RX_VALUE = re.compile(
     r"\bsuppliers?\b|\bvendors?\b|\bidle\b|\bdead stock\b|\bunused\b|\bexpensive\b",
     re.I,
 )
+RX_MOVES = re.compile(
+    r"\bwho (?:took|has taken|collected|picked)\b|\btaken out\b|\btook out\b|\btake out\b|\bcollect(?:ed)?\b|\bpicked up\b|"
+    r"\b(?:used|taken|went) for\b|\bfor (?:the |our )?[\w&.-]+ order\b|\bregister\b|\btake-?outs?\b",
+    re.I,
+)
+RX_FOR_ORDER = re.compile(r"\bfor (?:the |our )?([\w&.\- ]{2,40}?)(?: order| project)?\s*\??$", re.I)
 RX_TRENDS = re.compile(
     r"\btrends?\b|\busage\b|\bconsum\w*\b|\bburn\b|\bhow fast\b|\bper month\b|\bmonthly\b|\brun(?:ning)? out\b|"
     r"\bwhen will\b|\bover time\b|\bhistory\b|\bsince (?:may|june?|july?|aug(?:ust)?|sep(?:tember)?)\b|\bchanged?\b|"
@@ -948,6 +1015,7 @@ STOPWORDS = set(
     status details detail info information located location about more than less below under above over
     summary overview dashboard kpi kpis stats statistics breakdown overall report health whole entire full
     categories category s hi hello hey help thanks thank commands command use
+    took taken take takes collected collect picked pick used out who whom week month year today days last
     value worth valuation cost costs price prices spend spending spent money usd inr rupee rupees dollar dollars
     supplier suppliers vendor vendors idle dead unused expensive group grouped per each
     short shortage shortages shortfall shortfalls procure procurement purchase purchases purchased purchasing
@@ -1010,6 +1078,18 @@ async def answer_with_rules(prompt: str) -> dict[str, Any]:
 
     if RX_HELP.search(text) and not (RX_COUNT.search(text) or RX_LOW.search(text) or RX_LIST.search(text) or subject):
         answer = HELP_TEXT
+    elif RX_MOVES.search(text):
+        m = RX_FOR_ORDER.search(text)
+        order = m.group(1).strip() if m else None
+        low = text.lower()
+        days = 1 if "today" in low else 7 if "week" in low else 365 if "year" in low else 30
+        args = {"order": order, "days": days} if order else {"search": subject or None, "days": days}
+        out = await call("get_stock_movements", args)
+        if order and not (out.get("totals") or {}).get("takeOuts") and not out.get("error"):
+            out = await call("get_stock_movements", {"search": order, "days": days})
+        if not order and subject and not (out.get("totals") or {}).get("takeOuts") and not out.get("error"):
+            out = await call("get_stock_movements", {"person": subject, "days": days})  # "what did Priya collect"
+        answer = format_movements(out)
     elif RX_QUALITY.search(text) and not identifier:
         out = await call("get_data_quality_issues", {})
         answer = format_data_issues(out)
@@ -1101,27 +1181,97 @@ async def answer_with_rules(prompt: str) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Engine 2: Anthropic Claude tool-calling over the same MCP tools (optional)
+# Engine 2 (primary): Claude answers over the same MCP tools, returned as structured "answer cards"
+#   - Claude (ANTHROPIC_MODEL, default claude-sonnet-5-5) calls the read-only MCP tools, then writes a JSON answer:
+#     a summary sentence, stat boxes (cost, quantity, value...), supporting points, an optional comparison table,
+#     the items to show as detail cards, and follow-up questions. The JSON shape is enforced by the API
+#     (output_config.format), so the web UI can always render it.
+#   - If Claude can't be reached, /api/mcp-query falls back to the basic keyword router, clearly labelled.
 # ---------------------------------------------------------------------------
 
-CLAUDE_SYSTEM_PROMPT = """You are the Smart Inventory assistant. Employees ask you about the company's hardware inventory (LANforge chassis, radios, boards, attenuators, splitters, cables, antennas, spares) in everyday language, often with shorthand, typos, part numbers or odd capitalisation.
+CLAUDE_SYSTEM_PROMPT = """You are the Smart Inventory assistant. Engineers ask you about the company's hardware inventory (LANforge chassis, radios, boards, attenuators, splitters, cables, antennas, spares) in everyday language, often with shorthand, typos, part numbers or odd capitalisation.
 
 How to work:
-- Answer only from tool results. Call a tool before giving any number, and never invent items, quantities or prices.
-- Resolve the user's wording to items in the item catalog below before calling tools. Matching is not case-, space- or punctuation-sensitive: "ax200", "AX-200" and "Ax 200" all mean "AX200 Radios"; "be200ngwg" is "BE200 Radios"; "green chassis" is "CT523c Axiomtek chassis - Green". Pass the catalog's exact item name (or unitId) to tools. If the wording fits several items (e.g. "BE200" = the radios and the Gen3 BE200 boards), cover each one or ask which they mean.
+- Answer only from tool results. Call a tool before giving any number, and never invent items, quantities, prices, suppliers or dates.
+- Resolve the user's wording to items in the item catalog below before calling tools. Matching is not case-, space- or punctuation-sensitive: "ax200", "AX-200" and "Ax 200" all mean "AX200 Radios"; "be200ngwg" is "BE200 Radios"; "green chassis" is "CT523c Axiomtek chassis - Green". Pass the catalog's exact item name (or unitId) to tools. If the wording fits several items, cover each one.
 - If a tool finds nothing, try again with the catalog name or a broader term before saying it is not stocked.
-- Pick tools by intent: stock of one item -> get_stock or get_device_details; listing or filtering -> search_inventory; "what do we need to order", reorder, running low -> get_low_stock_alerts (reorder list with suggested quantities and cost); shortages against upcoming orders, approved purchases -> get_procurement_status; value, cost, suppliers, idle stock -> get_stock_value; customer orders -> get_upcoming_orders; usage, trends, running out -> get_stock_trends; mistakes in the sheet -> get_data_quality_issues; overview -> get_inventory_summary. Use several tools when the question needs them.
-- Turn numbers into a conclusion the reader can act on: what is short and by how much, what fixing it costs (USD and INR), whether approved purchases cover it, when an order would arrive, and any figure that looks wrong. Say which date a stock count is from when the data gives one. If the data has no requirement figures, say shortages cannot be worked out from it rather than reporting none.
+- Pick tools by intent: stock or price of one item -> get_stock or get_device_details (their devices carry a planning block with unitCostUsd, unitCostInr, stockValueUsd/Inr, supplier, leadTime, arrivalIfOrderedToday, upcomingRequirement, shortage, approvedQty, stockAsOf); listing or filtering -> search_inventory; "what do we need to order", reorder, running low -> get_low_stock_alerts; shortages against upcoming orders, approved purchases -> get_procurement_status; value, suppliers, idle stock -> get_stock_value; customer orders -> get_upcoming_orders; usage, trends, running out -> get_stock_trends; mistakes in the sheet -> get_data_quality_issues; who took what / what was taken for an order / usage by person or reason -> get_stock_movements (the kiosk take-out register: personName, orderRef, reason, quantity, date); overview -> get_inventory_summary (also has takeOutsLast7Days). Use several tools when the question needs them.
+- Turn numbers into a conclusion the reader can act on: what is short and by how much, what fixing it costs (USD and INR), whether approved purchases cover it, when an order would arrive, and any figure that looks wrong. Say which date a stock count is from when the data gives one.
 - You are read-only. Stock changes are made at the Raspberry Pi kiosk in the inventory room.
 
-Format: the chat window shows plain text with **bold** and line breaks only. Start with one sentence answering the question, with the key numbers in **bold**, then up to 8 lines starting with "• ". No tables, headings or code blocks. Be brief."""
+Your final reply is ONE JSON object (its schema is enforced). Fill it like this:
+- answer: one or two sentences that answer the question directly, key numbers in **bold**. Plain text, no bullet characters, no headings.
+- highlights: 1-6 stat boxes with the figures the person asked about, most important first. label = what the number is ("Unit cost", "In stock", "Stock value", "Need to order", "Shortage", "Order cost", "Arrives by", "Supplier"). value = the formatted figure with its unit or currency ("$10.06", "13 pcs", "₹12,424", "2 weeks", "14 Dec 2026"). detail = short context such as "₹955.70 each" or "13 × $10.06" or "count of 8 Sep 2026", else "". kind = quantity, cost, value, order, time, supplier, alert or info. tone = good, warning, danger, neutral or info. For any question about cost or price, include the unit cost (USD with INR in detail) and the total for the quantity concerned.
+- points: up to 8 short supporting lines without a leading bullet character; [] when the answer says it all.
+- table: only for comparisons or lists of 3+ items where columns help (e.g. Item | In stock | Unit cost | Value); otherwise title "" with empty columns and rows. At most 6 columns and 15 rows; every cell is a string.
+- itemIds: unitIds (exactly as in tool results) of the items the answer is about, most relevant first, at most 12. They are shown as detail cards under the answer. [] for overview answers.
+- focus: the card fields that matter for this question, from: quantity, cost, value, supplier, leadTime, reorder, requirement, location, status, history.
+- followUps: 0-3 short follow-up questions the person is likely to ask next.
+- caveats: one short sentence about data gaps (no price in the sheet, stock count is old, requirement unknown), else ""."""
+
+ANSWER_KINDS = ["quantity", "cost", "value", "order", "time", "supplier", "alert", "info"]
+ANSWER_TONES = ["good", "warning", "danger", "neutral", "info"]
+FOCUS_FIELDS = ["quantity", "cost", "value", "supplier", "leadTime", "reorder", "requirement", "location", "status", "history"]
+
+ANSWER_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "answer": {"type": "string", "description": "1-2 sentence direct answer, key numbers in **bold**"},
+        "highlights": {
+            "type": "array",
+            "description": "Stat boxes shown above the answer",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "label": {"type": "string"},
+                    "value": {"type": "string"},
+                    "detail": {"type": "string"},
+                    "kind": {"type": "string", "enum": ANSWER_KINDS},
+                    "tone": {"type": "string", "enum": ANSWER_TONES},
+                },
+                "required": ["label", "value", "detail", "kind", "tone"],
+                "additionalProperties": False,
+            },
+        },
+        "points": {"type": "array", "items": {"type": "string"}},
+        "table": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "columns": {"type": "array", "items": {"type": "string"}},
+                "rows": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
+            },
+            "required": ["title", "columns", "rows"],
+            "additionalProperties": False,
+        },
+        "itemIds": {"type": "array", "items": {"type": "string"}},
+        "focus": {"type": "array", "items": {"type": "string", "enum": FOCUS_FIELDS}},
+        "followUps": {"type": "array", "items": {"type": "string"}},
+        "caveats": {"type": "string"},
+    },
+    "required": ["answer", "highlights", "points", "table", "itemIds", "focus", "followUps", "caveats"],
+    "additionalProperties": False,
+}
 
 # Models that accept the server-side refusal fallback (`fallbacks: "default"`).
 FALLBACK_MODELS = ("claude-opus-5-5", "claude-sonnet-5-5", "claude-opus-5", "claude-fable-5")
 CATALOG_TTL_SECONDS = 300
+CLAUDE_STATUS_TTL_SECONDS = 300
+MAX_CARDS = 12
 
 _anthropic_client = None
 _catalog_cache: tuple[float, str] | None = None
+_refusal_fallback_enabled = True
+_claude_status: dict[str, Any] = {"checkedAt": 0.0}
+
+
+def pretty_model(model: str) -> str:
+    """claude-sonnet-5-5 -> Claude Sonnet 5.5"""
+    m = re.match(r"claude-([a-z]+)-(\d+)(?:-(\d+))?", model or "")
+    if not m:
+        return model or "Claude"
+    version = m.group(2) + (f".{m.group(3)}" if m.group(3) and len(m.group(3)) <= 2 else "")
+    return f"Claude {m.group(1).capitalize()} {version}"
 
 
 def _get_anthropic():
@@ -1129,9 +1279,42 @@ def _get_anthropic():
     if _anthropic_client is None:
         from anthropic import AsyncAnthropic
 
-        # Tool loops on larger models can take a while; the SDK retries 429/5xx itself.
+        # Tool loops can take a while; the SDK retries 429/5xx itself.
         _anthropic_client = AsyncAnthropic(api_key=ANTHROPIC_API_KEY, timeout=120.0, max_retries=2)
     return _anthropic_client
+
+
+async def claude_status(force: bool = False) -> dict[str, Any]:
+    """Is Claude usable right now? Checks the key + model with the (free) Models API, cached 5 minutes."""
+    if not ANTHROPIC_API_KEY:
+        return {"configured": False, "ok": False, "model": ANTHROPIC_MODEL, "error": "ANTHROPIC_API_KEY is not set in mcp-server/.env"}
+    now = time.monotonic()
+    if not force and _claude_status.get("checkedAt", 0) + CLAUDE_STATUS_TTL_SECONDS > now:
+        return {k: v for k, v in _claude_status.items() if k != "checkedAt"}
+    import anthropic
+
+    status: dict[str, Any] = {"configured": True, "ok": True, "model": ANTHROPIC_MODEL, "error": None}
+    try:
+        await _get_anthropic().models.retrieve(ANTHROPIC_MODEL)
+    except anthropic.AuthenticationError:
+        status.update(ok=False, error="The Anthropic API key was rejected - check ANTHROPIC_API_KEY")
+    except anthropic.NotFoundError:
+        status.update(ok=False, error=f"Model '{ANTHROPIC_MODEL}' is not available to this API key")
+    except anthropic.APIConnectionError:
+        status.update(ok=False, error="Cannot reach api.anthropic.com from the MCP server (network / proxy)")
+    except anthropic.APIStatusError as exc:
+        status.update(ok=False, error=f"Anthropic API error {exc.status_code}")
+    _claude_status.clear()
+    _claude_status.update(status, checkedAt=now)
+    return status
+
+
+def _remember_claude_failure(exc: Exception) -> None:
+    _claude_status.clear()
+    _claude_status.update(
+        configured=bool(ANTHROPIC_API_KEY), ok=False, model=ANTHROPIC_MODEL,
+        error=f"{exc.__class__.__name__}: {str(exc)[:200]}", checkedAt=time.monotonic(),
+    )
 
 
 async def catalog_text() -> str:
@@ -1158,9 +1341,18 @@ async def catalog_text() -> str:
 
 
 async def _create_message(client, **kwargs):
-    """Messages call with the server-side refusal fallback on models that support it."""
-    if ANTHROPIC_MODEL.startswith(FALLBACK_MODELS):
-        return await client.beta.messages.create(betas=["server-side-fallback-2026-07-01"], fallbacks="default", **kwargs)
+    """Messages call, with the server-side refusal fallback on models that support it."""
+    global _refusal_fallback_enabled
+    if _refusal_fallback_enabled and ANTHROPIC_MODEL.startswith(FALLBACK_MODELS):
+        import anthropic
+
+        try:
+            return await client.beta.messages.create(betas=["server-side-fallback-2026-07-01"], fallbacks="default", **kwargs)
+        except anthropic.BadRequestError as exc:
+            if "fallback" not in str(exc).lower():
+                raise
+            log.warning("Refusal fallback not accepted with this request shape - continuing without it: %s", exc)
+            _refusal_fallback_enabled = False
     return await client.messages.create(**kwargs)
 
 
@@ -1174,10 +1366,169 @@ def _clean_history(history: Any) -> list[dict[str, str]]:
         role = item.get("role")
         content = str(item.get("content") or "").strip()[:2000]
         if role in ("user", "assistant") and content:
-            messages.append({"role": role, "content": content})
+            if messages and messages[-1]["role"] == role:
+                messages[-1]["content"] += "\n" + content
+            else:
+                messages.append({"role": role, "content": content})
     while messages and messages[0]["role"] != "user":
         messages.pop(0)
+    while messages and messages[-1]["role"] == "user":
+        messages.pop()
     return messages
+
+
+def _parse_answer_json(text: str) -> dict[str, Any] | None:
+    text = (text or "").strip()
+    if not text:
+        return None
+    candidates = [text]
+    start, end = text.find("{"), text.rfind("}")
+    if 0 <= start < end:
+        candidates.append(text[start : end + 1])
+    for c in candidates:
+        try:
+            data = json.loads(c)
+        except ValueError:
+            continue
+        if isinstance(data, dict) and "answer" in data:
+            return data
+    return None
+
+
+def _as_str(value: Any, limit: int = 400) -> str:
+    return str(value if value is not None else "").strip()[:limit]
+
+
+def normalize_answer(data: dict[str, Any]) -> dict[str, Any]:
+    """Defensive clean-up of Claude's JSON so the UI never has to guess."""
+    highlights = []
+    for h in (data.get("highlights") or [])[:6]:
+        if not isinstance(h, dict) or not _as_str(h.get("value")):
+            continue
+        kind = _as_str(h.get("kind")).lower()
+        tone = _as_str(h.get("tone")).lower()
+        highlights.append(
+            {
+                "label": _as_str(h.get("label"), 60),
+                "value": _as_str(h.get("value"), 40),
+                "detail": _as_str(h.get("detail"), 120),
+                "kind": kind if kind in ANSWER_KINDS else "info",
+                "tone": tone if tone in ANSWER_TONES else "neutral",
+            }
+        )
+    table = data.get("table") if isinstance(data.get("table"), dict) else {}
+    columns = [_as_str(c, 40) for c in (table.get("columns") or [])][:6]
+    rows = [[_as_str(c, 80) for c in (r or [])][: len(columns)] for r in (table.get("rows") or []) if isinstance(r, list)][:15]
+    focus_lookup = {f.lower(): f for f in FOCUS_FIELDS}
+    return {
+        "answer": _as_str(data.get("answer"), 1500) or "I couldn't produce an answer for that question.",
+        "highlights": highlights,
+        "points": [_as_str(p, 300).lstrip("•-* ").strip() for p in (data.get("points") or []) if _as_str(p)][:8],
+        "table": {"title": _as_str(table.get("title"), 80), "columns": columns, "rows": rows} if columns and rows else None,
+        "itemIds": [_as_str(i, 120) for i in (data.get("itemIds") or []) if _as_str(i)][:MAX_CARDS],
+        "focus": [focus_lookup[f.lower()] for f in (data.get("focus") or []) if isinstance(f, str) and f.lower() in focus_lookup],
+        "followUps": [_as_str(f, 120) for f in (data.get("followUps") or []) if _as_str(f)][:3],
+        "caveats": _as_str(data.get("caveats"), 300),
+    }
+
+
+async def cards_for(item_ids: list[str], outputs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Detail cards for the items Claude picked: one backend lookup, so every card has the same rich fields."""
+    pool = collect_devices(outputs, limit=200)
+    if not item_ids:
+        return pool if 0 < len(pool) <= 6 else []
+    try:
+        data = await backend_get("/api/mcp/devices", {"unitIds": ",".join(item_ids), "limit": MAX_CARDS})
+        found = data.get("devices") or []
+        if found:
+            return found
+    except ToolError as exc:
+        log.warning("Could not load item cards: %s", exc)
+    wanted = {i.lower() for i in item_ids}
+    return [d for d in pool if str(d.get("unitId", "")).lower() in wanted or str(d.get("id", "")).lower() in wanted][:MAX_CARDS]
+
+
+# Fields that cost tokens without helping Claude answer (the UI fetches full records for its cards separately).
+LLM_DROP_KEYS = {"id", "updatedAt", "lastUpdatedBy", "sourceRow", "stockSheetRow", "importedAt", "createdAt", "lastImportedAt"}
+LLM_MAX_CHARS = 40000
+
+
+def _compact(value: Any) -> Any:
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            if k in LLM_DROP_KEYS:
+                continue
+            if k == "stockHistory" and isinstance(v, list):
+                v = [{"date": h.get("date"), "qty": h.get("qty")} for h in v[-4:] if isinstance(h, dict)]
+            v = _compact(v)
+            if v is None or v == "" or v == [] or v == {}:
+                continue
+            out[k] = v
+        return out
+    if isinstance(value, list):
+        return [_compact(v) for v in value]
+    return value
+
+
+LLM_SLIM_DEVICE = {
+    "deviceName", "unitId", "category", "location", "status", "quantity", "lowStockThreshold", "isLowStock",
+}
+LLM_SLIM_PLANNING = {
+    "supplier", "leadTime", "unitCostUsd", "unitCostInr", "stockValueUsd", "stockValueInr", "stockAsOf",
+    "upcomingRequirement", "shortage", "approvedQty", "arrivalIfOrderedToday",
+}
+LLM_SLIM_REORDER = {"suggestedOrderQty", "orderCostUsd", "orderCostInr", "arrivalIfOrderedToday", "outOfStock", "reorderLevel"}
+
+
+def _slim_device(d: Any) -> Any:
+    if not isinstance(d, dict):
+        return d
+    slim = {k: v for k, v in d.items() if k in LLM_SLIM_DEVICE}
+    if isinstance(d.get("planning"), dict):
+        slim["planning"] = {k: v for k, v in d["planning"].items() if k in LLM_SLIM_PLANNING}
+    if isinstance(d.get("reorder"), dict):
+        slim["reorder"] = {k: v for k, v in d["reorder"].items() if k in LLM_SLIM_REORDER}
+    return slim
+
+
+def llm_payload(out: dict[str, Any]) -> str:
+    """Tool output as compact, always-valid JSON for Claude: empty/noisy fields dropped, long lists shortened."""
+    data = dict(out) if isinstance(out, dict) else out
+    if isinstance(data, dict) and isinstance(data.get("devices"), list) and len(data["devices"]) > 15:
+        data["devices"] = [_slim_device(d) for d in data["devices"]]  # long lists: only the fields answers need
+    data = _compact(data)
+    text = json.dumps(data, default=str, ensure_ascii=False, separators=(",", ":"))
+    while len(text) > LLM_MAX_CHARS and isinstance(data, dict):
+        lists = [(k, v) for k, v in data.items() if isinstance(v, list) and len(v) > 5]
+        if not lists:
+            break
+        key, items = max(lists, key=lambda kv: len(json.dumps(kv[1], default=str)))
+        total = data.get(f"_{key}Total", len(items))
+        data[key] = items[: max(5, len(items) // 2)]
+        data[f"_{key}Total"] = total
+        data["_note"] = f"'{key}' shortened to the first {len(data[key])} of {total} entries (sorted as returned)"
+        text = json.dumps(data, default=str, ensure_ascii=False, separators=(",", ":"))
+    return text[:LLM_MAX_CHARS * 2]
+
+
+class CompactConnectorResults(McpMiddleware):
+    """MCP clients (Claude web / desktop / mobile / Code) get the same slim, always-valid JSON the portal sends to
+    Claude: long lists such as the 79-item reorder list stay well under client tool-result size limits."""
+
+    async def on_call_tool(self, context, call_next):
+        result = await call_next(context)
+        data = getattr(result, "structured_content", None)
+        if not isinstance(data, dict) or set(data.keys()) == {"result"}:
+            return result
+        try:
+            return ToolResult(structured_content=json.loads(llm_payload(data)))
+        except Exception as exc:  # never break a tool call because of compaction
+            log.warning("Could not compact %s result: %s", getattr(context.message, "name", "tool"), exc)
+            return result
+
+
+mcp.add_middleware(CompactConnectorResults())
 
 
 async def answer_with_claude(prompt: str, history: Any) -> dict[str, Any]:
@@ -1195,16 +1546,22 @@ async def answer_with_claude(prompt: str, history: Any) -> dict[str, Any]:
     messages: list[dict[str, Any]] = [*_clean_history(history), {"role": "user", "content": prompt}]
     calls: list[dict[str, Any]] = []
     outputs: list[dict[str, Any]] = []
+    output_config: dict[str, Any] = {"format": {"type": "json_schema", "schema": ANSWER_SCHEMA}}
+    if ANTHROPIC_EFFORT in ("low", "medium", "high", "xhigh", "max"):
+        output_config["effort"] = ANTHROPIC_EFFORT
 
-    def result(answer: str, data: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def finish(structured: dict[str, Any]) -> dict[str, Any]:
+        answer = normalize_answer(structured)
+        devices = await cards_for(answer.pop("itemIds"), outputs)
         return {
-            "answer": answer,
+            **answer,
+            "devices": devices,
             "engine": "claude",
+            "engineLabel": pretty_model(ANTHROPIC_MODEL),
             "model": ANTHROPIC_MODEL,
             "toolUsed": calls[-1]["tool"] if calls else None,
             "toolCalls": calls,
-            "devices": collect_devices(outputs),
-            "data": data if data is not None else (strip_devices(outputs[-1]) if outputs else {}),
+            "data": strip_devices(outputs[-1]) if outputs else {},
         }
 
     async def run_tool(block) -> dict[str, Any]:
@@ -1215,21 +1572,20 @@ async def answer_with_claude(prompt: str, history: Any) -> dict[str, Any]:
         return {
             "type": "tool_result",
             "tool_use_id": block.id,
-            "content": json.dumps(out, default=str)[:60000],
+            "content": llm_payload(out),
             "is_error": bool(out.get("error")),
         }
 
     for _ in range(MAX_TOOL_ROUNDS):
-        kwargs: dict[str, Any] = {
-            "model": ANTHROPIC_MODEL,
-            "max_tokens": 16000,
-            "system": system,
-            "tools": tools,
-            "messages": messages,
-        }
-        if ANTHROPIC_EFFORT:
-            kwargs["output_config"] = {"effort": ANTHROPIC_EFFORT}
-        response = await _create_message(client, **kwargs)
+        response = await _create_message(
+            client,
+            model=ANTHROPIC_MODEL,
+            max_tokens=16000,
+            system=system,
+            tools=tools,
+            messages=messages,
+            output_config=output_config,
+        )
         usage = getattr(response, "usage", None)
         if usage is not None:
             log.debug("claude usage: in=%s cached=%s out=%s", usage.input_tokens, usage.cache_read_input_tokens, usage.output_tokens)
@@ -1247,20 +1603,103 @@ async def answer_with_claude(prompt: str, history: Any) -> dict[str, Any]:
 
         text = "".join(getattr(b, "text", "") for b in response.content if getattr(b, "type", None) == "text").strip()
         if stop == "refusal":
-            return result("I can't help with that request. Ask me about stock, shortages, costs, orders or usage.")
-        if stop == "max_tokens" and not text:
-            return result("That answer got too long - please ask about fewer items at once.")
-        return result(text or "I couldn't produce an answer for that question.")
+            return await finish({"answer": "I can't help with that request. Ask me about stock, costs, shortages, orders or usage."})
+        structured = _parse_answer_json(text)
+        if structured is None:
+            if stop == "max_tokens":
+                return await finish({"answer": "That answer got too long - please ask about fewer items at once."})
+            return await finish({"answer": text or "I couldn't produce an answer for that question."})
+        return await finish(structured)
 
-    return {
-        "answer": "That question needed too many lookups - please make it more specific.",
-        "engine": "claude",
-        "model": ANTHROPIC_MODEL,
-        "toolUsed": calls[-1]["tool"] if calls else None,
-        "toolCalls": calls,
-        "devices": collect_devices(outputs),
-        "data": {},
-    }
+    return await finish({"answer": "That question needed too many lookups - please make it more specific."})
+
+
+# ---------------------------------------------------------------------------
+# Engine 1 wrapper: basic mode (keyword router) with deterministic stat boxes, used only when Claude is unavailable
+# ---------------------------------------------------------------------------
+
+
+def _box(label: str, value: str, detail: str = "", kind: str = "info", tone: str = "neutral") -> dict[str, str]:
+    return {"label": label, "value": value, "detail": detail, "kind": kind, "tone": tone}
+
+
+def basic_highlights(tool: str | None, data: dict[str, Any], devices: list[dict[str, Any]]) -> tuple[list[dict[str, str]], list[str]]:
+    boxes: list[dict[str, str]] = []
+    focus: list[str] = ["quantity"]
+    if tool in ("get_stock", "search_inventory", "get_device_details") and devices:
+        available = data.get("availableQuantity")
+        if available is None:
+            available = sum(d.get("quantity", 0) for d in devices if d.get("status") == "available")
+        total = data.get("totalQuantity", sum(d.get("quantity", 0) for d in devices))
+        boxes.append(_box("In stock", f"{available} pcs", f"{total} tracked in total" if total != available else "", "quantity", "good" if available else "danger"))
+        plans = [d.get("planning") or {} for d in devices]
+        if len(devices) == 1 and plans[0].get("unitCostUsd") is not None:
+            p = plans[0]
+            inr = f"{_inr(p['unitCostInr'])} each" if p.get("unitCostInr") is not None else ""
+            boxes.append(_box("Unit cost", _usd(p["unitCostUsd"]), inr, "cost"))
+            if p.get("stockValueUsd") is not None:
+                boxes.append(_box("Stock value", _usd(p["stockValueUsd"]), f"{devices[0].get('quantity', 0)} × {_usd(p['unitCostUsd'])}", "value"))
+            if p.get("supplier"):
+                boxes.append(_box("Supplier", p["supplier"][:40], f"lead time {p['leadTime']}" if p.get("leadTime") else "", "supplier"))
+            focus += ["cost", "value", "supplier"]
+        elif any(p.get("stockValueUsd") is not None for p in plans):
+            value = sum(p.get("stockValueUsd") or 0 for p in plans)
+            value_inr = sum(p.get("stockValueInr") or 0 for p in plans)
+            boxes.append(_box("Stock value", _usd(value), _inr(value_inr) if value_inr else "", "value"))
+            boxes.append(_box("Items", str(len(devices)), "", "info"))
+            focus += ["cost", "value"]
+    elif tool == "get_stock_movements":
+        t = data.get("totals") or {}
+        days = (data.get("period") or {}).get("days", 30)
+        boxes += [
+            _box("Taken out", f"{t.get('unitsOut', 0)} pcs", f"{t.get('takeOuts', 0)} take-outs · last {days} days", "quantity", "warning"),
+            _box("Returned", f"{t.get('unitsReturned', 0)} pcs", "", "quantity", "good"),
+            _box("Orders", str(t.get("orders", 0)), "customer + internal", "order"),
+            _box("People", str(t.get("people", 0)), "", "info"),
+        ]
+        focus = ["quantity", "history"]
+    elif tool == "get_low_stock_alerts":
+        boxes.append(_box("Need to order", str(data.get("count", 0)), "at or below reorder level", "order", "warning"))
+        boxes.append(_box("Out of stock", str(data.get("outOfStockCount", 0)), "", "alert", "danger" if data.get("outOfStockCount") else "good"))
+        if data.get("estimatedOrderCostUsd"):
+            boxes.append(_box("Order cost", _usd(data["estimatedOrderCostUsd"]), _inr(data.get("estimatedOrderCostInr")), "cost"))
+        focus = ["quantity", "reorder", "cost", "supplier"]
+    elif tool == "get_inventory_summary":
+        t = data.get("totals") or {}
+        boxes += [
+            _box("Total units", str(t.get("totalUnits", 0)), f"{t.get('deviceRecords', 0)} records", "quantity"),
+            _box("Need to order", str(t.get("lowStockCount", 0)), "", "order", "warning"),
+            _box("Out of stock", str(t.get("outOfStockCount", 0)), "", "alert", "danger"),
+        ]
+    elif tool == "get_stock_value":
+        t = data.get("totals") or {}
+        if t.get("stockValueUsd") is not None:
+            boxes.append(_box("Stock value", _usd(t["stockValueUsd"]), _inr(t.get("stockValueInr")), "value"))
+        if t.get("committedToUpcomingOrdersUsd") is not None:
+            boxes.append(_box("Committed to orders", _usd(t["committedToUpcomingOrdersUsd"]), "", "value", "info"))
+        if t.get("idleStockValueUsd") is not None:
+            boxes.append(_box("Idle stock", _usd(t["idleStockValueUsd"]), f"{t.get('idleItems', 0)} items", "value", "warning"))
+        focus = ["value", "cost"]
+    return boxes, focus
+
+
+async def answer_basic(prompt: str, reason: str | None = None) -> dict[str, Any]:
+    result = await answer_with_rules(prompt)
+    boxes, focus = basic_highlights(result.get("toolUsed"), result.get("data") or {}, result.get("devices") or [])
+    result.update(
+        engine="basic",
+        engineLabel="Basic mode (keyword lookup, not Claude)",
+        highlights=boxes,
+        points=[],
+        table=None,
+        focus=focus,
+        followUps=[],
+        caveats="",
+        devices=(result.get("devices") or [])[:MAX_CARDS],
+    )
+    if reason:
+        result["fallbackReason"] = reason
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1392,14 +1831,18 @@ async def health(_request: Request) -> JSONResponse:
         backend_ok = response.status_code == 200
     except httpx.HTTPError:
         backend_ok = False
+    claude = await claude_status(force=_request.query_params.get("recheck") == "1")
     return JSONResponse(
         {
             "status": "ok",
             "service": "SmartInventoryMCP",
             "backend": "reachable" if backend_ok else "unreachable",
-            "engine": "claude" if ANTHROPIC_API_KEY else "rules",
+            "engine": "claude" if claude["ok"] else "basic",
+            "engineLabel": pretty_model(ANTHROPIC_MODEL) if claude["ok"] else "Basic mode (keyword lookup, not Claude)",
             "model": ANTHROPIC_MODEL if ANTHROPIC_API_KEY else None,
             "effort": (ANTHROPIC_EFFORT or "model default") if ANTHROPIC_API_KEY else None,
+            "claude": claude,
+            "publicUrl": MCP_PUBLIC_URL or None,
             "tools": sorted(READ_ONLY_TOOLS),
         }
     )
@@ -1425,15 +1868,16 @@ async def mcp_query(request: Request) -> JSONResponse:
     principal = _principal(request)
     started = time.perf_counter()
 
-    if ANTHROPIC_API_KEY and engine != "rules":
+    if ANTHROPIC_API_KEY and engine not in ("rules", "basic"):
         try:
             result = await answer_with_claude(prompt, body.get("history"))
-        except Exception as exc:  # network / quota / auth problems -> deterministic fallback
-            log.warning("Claude engine failed, using rules engine: %s", exc)
-            result = await answer_with_rules(prompt)
-            result["fallbackReason"] = f"Claude unavailable ({exc.__class__.__name__})"
+        except Exception as exc:  # network / quota / auth problems -> labelled basic-mode backup
+            log.warning("Claude engine failed, answering in basic mode: %s: %s", exc.__class__.__name__, exc)
+            _remember_claude_failure(exc)
+            result = await answer_basic(prompt, f"Claude unavailable ({exc.__class__.__name__})")
     else:
-        result = await answer_with_rules(prompt)
+        reason = None if engine in ("rules", "basic") else "Claude is not configured (ANTHROPIC_API_KEY is empty)"
+        result = await answer_basic(prompt, reason)
 
     result["elapsedMs"] = round((time.perf_counter() - started) * 1000)
     result["askedBy"] = principal.get("name")

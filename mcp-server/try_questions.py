@@ -5,7 +5,7 @@ Ask the running MCP server a set of tricky questions and print what it answers.
     .\.venv\Scripts\python try_questions.py "how many ax-200?" "what is running out?"
 
 Uses POST /api/mcp-query - the same path as the Employee page - so with ANTHROPIC_API_KEY set the answers come
-from Claude (each question is a few API calls; Opus at medium effort costs roughly 1-3 US cents per question).
+from Claude (each question is a few API calls).
 """
 
 import os
@@ -43,7 +43,14 @@ def main() -> None:
         tools = ", ".join(c["tool"] + str(c.get("args") or "") for c in data.get("toolCalls", []))
         print(f"Q: {q}\n   [{data.get('engine')}{' - ' + data['fallbackReason'] if data.get('fallbackReason') else ''}] "
               f"{time.perf_counter() - start:.1f}s  tools: {tools or '-'}")
-        print("   " + (data.get("answer") or str(data)).replace("\n", "\n   ") + "\n")
+        print("   " + (data.get("answer") or str(data)).replace("\n", "\n   "))
+        for box in data.get("highlights") or []:
+            print(f"   [{box['label']}: {box['value']}{' - ' + box['detail'] if box.get('detail') else ''}]")
+        for point in data.get("points") or []:
+            print(f"   - {point}")
+        if data.get("devices"):
+            print("   cards: " + ", ".join(d.get("deviceName", "?") for d in data["devices"]))
+        print()
 
 
 if __name__ == "__main__":

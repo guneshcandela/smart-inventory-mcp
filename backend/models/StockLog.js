@@ -24,6 +24,12 @@ const stockLogSchema = new mongoose.Schema(
     role: { type: String, enum: ['admin', 'user', 'system'], default: 'system' },
     source: { type: String, enum: ['kiosk', 'import', 'system'], default: 'kiosk' },
     note: { type: String, default: '', maxlength: 500 },
+    // Take-out register (kiosk): who physically took / returned the items and for which order or reason.
+    personName: { type: String, default: '', index: true },
+    reason: { type: String, default: '' }, //          id from config/kioskReasons.json, e.g. customer_order
+    reasonLabel: { type: String, default: '' }, //     e.g. "Customer order"
+    orderRef: { type: String, default: '', index: true }, // e.g. "Ericsson PO-4471" or "Internal - lab rebuild"
+    newStock: { type: Boolean, default: false }, //   true = purchase / delivery coming in (not a return)
     timestamp: { type: Date, default: Date.now, index: true },
   },
   {
@@ -39,6 +45,7 @@ const stockLogSchema = new mongoose.Schema(
 );
 
 stockLogSchema.index({ deviceId: 1, timestamp: -1 });
+stockLogSchema.index({ orderRef: 1, timestamp: -1 });
 
 stockLogSchema.statics.ACTIONS = ACTIONS;
 

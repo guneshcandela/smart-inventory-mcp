@@ -8,6 +8,8 @@ const {
   updateStockByIdentifier,
   getActivity,
   getSummary,
+  getReasons,
+  getMovements,
 } = require('../controllers/kioskController');
 const { protect } = require('../middleware/authMiddleware');
 
@@ -19,6 +21,8 @@ router.use(protect);
 router.get('/summary', getSummary);
 router.get('/categories', getCategories);
 router.get('/activity', getActivity);
+router.get('/reasons', getReasons); //     take-out screen: reasons, staff names, order suggestions
+router.get('/movements', getMovements); // take-out register (who / what / which order)
 router.get('/lookup', lookupDevice);
 router.get('/devices', listDevices);
 router.get('/devices/:id', getDevice);

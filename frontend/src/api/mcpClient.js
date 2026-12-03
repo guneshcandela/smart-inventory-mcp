@@ -62,14 +62,18 @@ async function request(path, { method = 'GET', body, timeoutMs = 60000, signal }
   }
 }
 
-/** Plain-English question -> { answer, toolUsed, toolCalls, devices, engine, data } */
+/**
+ * Plain-English question -> Claude (via the MCP server's read-only tools) ->
+ * { answer, highlights (stat boxes), points, table, devices (item cards), focus, followUps, caveats, engine, engineLabel }
+ */
 export function askInventory(prompt, history = [], options = {}) {
   // Claude may chain several lookups for analysis questions - allow up to 2 minutes.
   return request('/api/mcp-query', { method: 'POST', body: { prompt, history }, timeoutMs: 120000, ...options });
 }
 
-export function mcpHealth() {
-  return request('/health', { timeoutMs: 6000 });
+/** { status, backend, engine: 'claude' | 'basic', engineLabel, model, claude: { ok, error } }. recheck=true re-tests Claude now. */
+export function mcpHealth({ recheck = false } = {}) {
+  return request(recheck ? '/health?recheck=1' : '/health', { timeoutMs: 15000 });
 }
 
 export function listMcpTools() {

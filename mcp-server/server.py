@@ -1196,6 +1196,7 @@ How to work:
 - Resolve the user's wording to items in the item catalog below before calling tools. Matching is not case-, space- or punctuation-sensitive: "ax200", "AX-200" and "Ax 200" all mean "AX200 Radios"; "be200ngwg" is "BE200 Radios"; "green chassis" is "CT523c Axiomtek chassis - Green". Pass the catalog's exact item name (or unitId) to tools. If the wording fits several items, cover each one.
 - If a tool finds nothing, try again with the catalog name or a broader term before saying it is not stocked.
 - Pick tools by intent: stock or price of one item -> get_stock or get_device_details (their devices carry a planning block with unitCostUsd, unitCostInr, stockValueUsd/Inr, supplier, leadTime, arrivalIfOrderedToday, upcomingRequirement, shortage, approvedQty, stockAsOf); listing or filtering -> search_inventory; "what do we need to order", reorder, running low -> get_low_stock_alerts; shortages against upcoming orders, approved purchases -> get_procurement_status; value, suppliers, idle stock -> get_stock_value; customer orders -> get_upcoming_orders; usage, trends, running out -> get_stock_trends; mistakes in the sheet -> get_data_quality_issues; who took what / what was taken for an order / usage by person or reason -> get_stock_movements (the kiosk take-out register: personName, orderRef, reason, quantity, date); overview -> get_inventory_summary (also has takeOutsLast7Days). Use several tools when the question needs them.
+- Be economical. A count, price or "how many" question about named items needs ONE get_stock call (one per item, in parallel): answer as soon as you have it. Do not call movements, trends or details tools "to be sure" unless the question asks about them. Never repeat a call with the same arguments - its result has not changed.
 - Turn numbers into a conclusion the reader can act on: what is short and by how much, what fixing it costs (USD and INR), whether approved purchases cover it, when an order would arrive, and any figure that looks wrong. Say which date a stock count is from when the data gives one.
 - You are read-only. Stock changes are made at the Raspberry Pi kiosk in the inventory room.
 
@@ -1564,19 +1565,28 @@ async def answer_with_claude(prompt: str, history: Any) -> dict[str, Any]:
             "data": strip_devices(outputs[-1]) if outputs else {},
         }
 
+    # Identical calls (same tool + arguments) within one question run once; repeats get a short "unchanged" note
+    # instead of the full payload, so Claude stops re-checking and the round budget is not burnt on duplicates.
+    seen: dict[str, "asyncio.Future[dict[str, Any]]"] = {}
+
     async def run_tool(block) -> dict[str, Any]:
         args = dict(block.input or {})
-        out = await invoke_tool(block.name, args)
-        calls.append({"tool": block.name, "args": args})
-        outputs.append(out)
-        return {
-            "type": "tool_result",
-            "tool_use_id": block.id,
-            "content": llm_payload(out),
-            "is_error": bool(out.get("error")),
-        }
+        key = f"{block.name}:{json.dumps(args, sort_keys=True, default=str)}"
+        repeat = key in seen
+        if not repeat:
+            seen[key] = asyncio.ensure_future(invoke_tool(block.name, args))
+            calls.append({"tool": block.name, "args": args})
+        out = await seen[key]
+        if repeat:
+            content = "Same call as earlier in this conversation - the result is unchanged. Answer from the results you already have."
+        else:
+            outputs.append(out)
+            content = llm_payload(out)
+        return {"type": "tool_result", "tool_use_id": block.id, "content": content, "is_error": bool(out.get("error"))}
 
-    for _ in range(MAX_TOOL_ROUNDS):
+    for round_no in range(MAX_TOOL_ROUNDS + 1):
+        # Last round: tools switched off, so Claude must answer from what it has instead of the question failing.
+        last_round = round_no == MAX_TOOL_ROUNDS
         response = await _create_message(
             client,
             model=ANTHROPIC_MODEL,
@@ -1585,10 +1595,15 @@ async def answer_with_claude(prompt: str, history: Any) -> dict[str, Any]:
             tools=tools,
             messages=messages,
             output_config=output_config,
+            **({"tool_choice": {"type": "none"}} if last_round else {}),
         )
         usage = getattr(response, "usage", None)
         if usage is not None:
             log.debug("claude usage: in=%s cached=%s out=%s", usage.input_tokens, usage.cache_read_input_tokens, usage.output_tokens)
+        log.info(
+            "claude round %d stop=%s tools=%s", round_no + 1, response.stop_reason,
+            [getattr(b, "name", "") for b in response.content if getattr(b, "type", None) == "tool_use"],
+        )
 
         # Keep the assistant turn exactly as returned (thinking / fallback blocks must be passed back unchanged).
         messages.append({"role": "assistant", "content": response.content})
@@ -1611,7 +1626,7 @@ async def answer_with_claude(prompt: str, history: Any) -> dict[str, Any]:
             return await finish({"answer": text or "I couldn't produce an answer for that question."})
         return await finish(structured)
 
-    return await finish({"answer": "That question needed too many lookups - please make it more specific."})
+    return await finish({"answer": "I couldn't finish that answer - please try asking about fewer items at once."})
 
 
 # ---------------------------------------------------------------------------

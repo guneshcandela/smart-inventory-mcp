@@ -1,4 +1,5 @@
 const { reorderInfo, crossedReorderLevel } = require('../utils/reorder');
+const { movementContext, movementReport, kioskChoices } = require('../utils/movements');
 const mongoose = require('mongoose');
 const Device = require('../models/Device');
 const StockLog = require('../models/StockLog');
@@ -67,6 +68,8 @@ async function buildSummary() {
     StockLog.countDocuments({ timestamp: { $gte: new Date(Date.now() - 24 * 60 * 60 * 1000) } }),
   ]);
 
+  const week = await movementReport({ days: 7, action: 'all', limit: 1 });
+
   const totals = totalsAgg[0] || {
     deviceRecords: 0, totalUnits: 0, availableUnits: 0, deployedUnits: 0, lowStockCount: 0, outOfStockCount: 0, categories: [],
   };
@@ -86,6 +89,10 @@ async function buildSummary() {
     byStatus: byStatus.map((s) => ({ status: s._id, records: s.records, units: s.units })),
     lowStock: lowStockDocs.map((d) => d.toJSON()),
     recentActivity: recentActivity.map((l) => l.toJSON()),
+    takeOutsLast7Days: {
+      ...week.totals,
+      topOrders: week.byOrder.filter((o) => o.unitsOut > 0 && o.reason !== 'Correction / undo').slice(0, 5).map((o) => ({ order: o.order, reason: o.reason, unitsOut: o.unitsOut, people: o.people })),
+    },
     generatedAt: new Date().toISOString(),
   };
 }
@@ -123,6 +130,11 @@ async function applyStockChange(deviceId, payload, user) {
   }
   const note = typeof payload.note === 'string' ? payload.note.trim().slice(0, 500) : '';
 
+  // Who is taking it and for which order / reason (required for take-outs, optional for returns).
+  const context = movementContext({ delta, hasQty, reason: payload.reason, orderRef: payload.orderRef, personName: payload.personName, note });
+  if (context.error) return { status: 400, body: { message: context.error, needsReason: true } };
+  const who = context.fields;
+
   const filter = { _id: deviceId };
   const update = { $set: { lastUpdatedBy: user.name } };
   if (hasDelta) {
@@ -145,9 +157,13 @@ async function applyStockChange(deviceId, payload, user) {
     };
   }
 
-  const after = await Device.findById(deviceId);
   const previousQty = before.quantity;
   const newQty = hasDelta ? previousQty + delta : hasQty ? quantity : previousQty;
+  // The count on record is now known as of today (keeps "in stock · as of" and run-out projections honest).
+  if (newQty !== previousQty && before.planning && before.planning.stockAsOf) {
+    await Device.updateOne({ _id: before._id }, { $set: { 'planning.stockAsOf': new Date().toISOString().slice(0, 10) } });
+  }
+  const after = await Device.findById(deviceId);
   const finalStatus = hasStatus ? newStatus : before.status;
 
   if (newQty === previousQty && finalStatus === before.status) {
@@ -175,12 +191,20 @@ async function applyStockChange(deviceId, payload, user) {
     role: user.role,
     source: 'kiosk',
     note,
+    ...who,
   });
 
   const qtyText = newQty !== previousQty ? ` (${previousQty} → ${newQty})` : '';
   const statusText = finalStatus !== before.status ? ` [${before.status} → ${finalStatus}]` : '';
   const countText = hasDelta ? ` ${Math.abs(delta)} ×` : '';
-  const message = `${ACTION_LABELS[action]}${countText} ${before.deviceName}${qtyText}${statusText}`;
+  const purpose = who.orderRef || (who.reason && !['stock_count', 'correction'].includes(who.reason) ? who.reasonLabel : '');
+  let forText = purpose ? ` ${action === 'restock' ? 'from' : 'for'} ${purpose}` : '';
+  let label = action === 'restock' && purpose ? 'Returned' : ACTION_LABELS[action];
+  if (who.newStock) {
+    label = ACTION_LABELS[action];
+    forText = ` - ${who.reasonLabel.toLowerCase()}${who.orderRef ? ` (${who.orderRef})` : ''}`;
+  }
+  const message = `${label}${countText} ${before.deviceName}${forText}${qtyText}${statusText}`;
 
   const device = after.toJSON();
   const logJson = log.toJSON();
@@ -267,6 +291,26 @@ async function getActivity(req, res) {
   return res.json({ activity: logs.map((l) => l.toJSON()) });
 }
 
+/** GET /api/kiosk/reasons - pick lists for the take-out screen: reasons, staff names, order suggestions */
+async function getReasons(_req, res) {
+  return res.json(await kioskChoices());
+}
+
+/** GET /api/kiosk/movements (and /api/dashboard/movements, /api/mcp/movements) - the take-out register */
+async function getMovements(req, res) {
+  return res.json(
+    await movementReport({
+      days: req.query.days,
+      action: req.query.action,
+      order: req.query.order,
+      reason: req.query.reason,
+      person: req.query.person,
+      search: req.query.search,
+      limit: req.query.limit,
+    })
+  );
+}
+
 /** GET /api/kiosk/summary - optional KPI strip for the employee UI and kiosk */
 async function getSummary(_req, res) {
   return res.json(await buildSummary());
@@ -281,6 +325,8 @@ module.exports = {
   updateStockByIdentifier,
   getActivity,
   getSummary,
+  getReasons,
+  getMovements,
   buildSummary,
   applyStockChange,
 };

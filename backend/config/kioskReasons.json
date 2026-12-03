@@ -1,0 +1,13 @@
+{
+  "_help": "Reasons the kiosk offers when someone takes items out (required) or returns them (optional). needsOrder = also ask which order (customer name / order no.). needsNote = ask for a short description. use = 'out' (take-outs only), 'in' (stock coming in only) or 'both' (default). 'people' = staff names always shown on the kiosk's 'Who is taking this?' screen (names typed at the kiosk are remembered automatically).",
+  "reasons": [
+    { "id": "customer_order", "label": "Customer order", "needsOrder": true, "orderLabel": "Customer / order no." },
+    { "id": "internal_order", "label": "Internal order", "needsOrder": true, "orderLabel": "Internal order / project" },
+    { "id": "rnd_testing", "label": "R&D / testing", "needsOrder": false },
+    { "id": "repair_rma", "label": "Repair / RMA", "needsOrder": false },
+    { "id": "demo_event", "label": "Demo / event", "needsOrder": false },
+    { "id": "other", "label": "Other", "needsOrder": false, "needsNote": true },
+    { "id": "new_stock", "label": "New stock arrived", "use": "in", "needsOrder": false }
+  ],
+  "people": []
+}

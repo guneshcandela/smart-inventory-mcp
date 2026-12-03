@@ -15,10 +15,13 @@ const authRoutes = require('./routes/authRoutes');
 const importRoutes = require('./routes/importRoutes');
 const kioskRoutes = require('./routes/kioskRoutes');
 const mcpApiRoutes = require('./routes/mcpApiRoutes');
+const dashboardRoutes = require('./routes/dashboardRoutes');
+const chatRoutes = require('./routes/chatRoutes');
 const { seedDefaultUsers } = require('./controllers/authController');
 const { importRows } = require('./controllers/importController');
 const { initWebSocket, getClientCount, closeWebSocket } = require('./utils/wsBroadcaster');
 const { getSampleRows } = require('./utils/generateSampleExcel');
+const { startChatRetention } = require('./utils/chatRetention');
 const Device = require('./models/Device');
 
 const PORT = Number(process.env.PORT || 5000);
@@ -54,6 +57,8 @@ app.use('/api/auth', authRoutes);
 app.use('/api/import', importRoutes);
 app.use('/api/kiosk', kioskRoutes);
 app.use('/api/mcp', mcpApiRoutes);
+app.use('/api/dashboard', dashboardRoutes);
+app.use('/api/chats', chatRoutes);
 
 app.use('/api', (req, res) => res.status(404).json({ message: `Route not found: ${req.method} ${req.originalUrl}` }));
 
@@ -101,6 +106,7 @@ async function start() {
   await connectDB();
   await seedDefaultUsers();
   await seedSampleInventoryIfEmpty();
+  startChatRetention();
 
   const { server, scheme } = createServer();
   initWebSocket(server, { path: '/ws' });

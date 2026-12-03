@@ -73,7 +73,7 @@ export function AuthProvider({ children }) {
       isAdmin: user?.role === 'admin',
       login,
       logout,
-      preferredUi: storageGet(UI_PREF_KEY) || 'employee',
+      preferredUi: storageGet(UI_PREF_KEY) === 'kiosk' ? 'kiosk' : 'engineer',
       setPreferredUi: (ui) => storageSet(UI_PREF_KEY, ui),
     }),
     [token, user, checking, login, logout]

@@ -32,6 +32,7 @@ import {
 import { useAuth } from '../context/AuthContext';
 import api, { apiError, wsUrl } from '../api/axiosClient';
 import ExcelUploadModal from '../components/ExcelUploadModal';
+import CheckoutSheet from '../components/kiosk/CheckoutSheet';
 
 const IDLE_RESET_MS = 90 * 1000;
 
@@ -64,13 +65,15 @@ function isOut(d) {
 }
 
 function activityText(log) {
-  const who = log.role === 'system' ? 'Excel sync' : log.updatedByName || 'Someone';
+  const who = log.role === 'system' ? 'Excel sync' : log.personName || log.updatedByName || 'Someone';
   const n = Math.abs(log.delta || 0);
+  const purpose = log.orderRef || (log.reasonLabel && !['stock_count', 'correction'].includes(log.reason) ? log.reasonLabel : '');
   switch (log.action) {
     case 'take_out':
-      return `${who} took out ${n} × ${log.deviceName} (${log.previousQty}→${log.newQty})`;
+      return `${who} took ${n} × ${log.deviceName}${purpose ? ` for ${purpose}` : ''}`;
     case 'restock':
-      return `${who} restocked ${n} × ${log.deviceName} (${log.previousQty}→${log.newQty})`;
+      if (log.newStock) return `${who} restocked ${n} × ${log.deviceName} (${(log.reasonLabel || 'new stock').toLowerCase()})`;
+      return `${who} returned ${n} × ${log.deviceName}${purpose ? ` from ${purpose}` : ''}`;
     case 'set_quantity':
       return `${who} set ${log.deviceName} to ${log.newQty}`;
     case 'status_change':
@@ -246,7 +249,7 @@ function NumPad({ initial, deviceName, busy, onCancel, onSubmit }) {
   );
 }
 
-function ActionSheet({ device, busy, onClose, onDelta, onStatus, onExact }) {
+function ActionSheet({ device, busy, session, onClose, onDelta, onStatus, onExact, onEndSession }) {
   const Icon = categoryIcon(device.category);
   const out = isOut(device);
   const status = STATUS_BY_ID[device.status];
@@ -293,8 +296,12 @@ function ActionSheet({ device, busy, onClose, onDelta, onStatus, onExact }) {
             <dd className="truncate font-mono font-bold text-slate-700">{device.deviceKey}</dd>
             <dt className="font-semibold text-slate-400">Unit</dt>
             <dd className="truncate font-mono font-bold text-slate-700">{device.unitId}</dd>
-            <dt className="font-semibold text-slate-400">Host</dt>
-            <dd className="truncate font-mono font-bold text-slate-700">{device.hostname || '—'}</dd>
+            {device.hostname ? (
+              <>
+                <dt className="font-semibold text-slate-400">Host</dt>
+                <dd className="truncate font-mono font-bold text-slate-700">{device.hostname}</dd>
+              </>
+            ) : null}
             <dt className="font-semibold text-slate-400">Where</dt>
             <dd className="truncate font-bold text-slate-700">{device.location || '—'}</dd>
           </dl>
@@ -314,7 +321,22 @@ function ActionSheet({ device, busy, onClose, onDelta, onStatus, onExact }) {
         <div className="flex flex-col gap-2">
           <div className="rounded-3xl bg-white p-2.5 shadow-sm">
             <p className="mb-1.5 flex items-center gap-1.5 text-xs font-black uppercase tracking-wider text-kiosk-red">
-              <PackageMinus className="h-4 w-4" /> Collect / Take out
+              <PackageMinus className="h-4 w-4 shrink-0" />
+              <span className="whitespace-nowrap">{session?.personName ? 'Take out' : 'Collect / Take out'}</span>
+              {session?.personName && (
+                <button
+                  type="button"
+                  onClick={onEndSession}
+                  className="ml-auto flex min-w-0 items-center gap-1 rounded-full bg-kiosk-cream px-2 py-0.5 text-[11px] normal-case tracking-normal text-kiosk-ink"
+                  title="Tap to start fresh for someone else"
+                >
+                  <span className="truncate">
+                    {session.personName}
+                    {session.orderRef || session.reason ? ` · ${session.orderRef || session.reason}` : ''}
+                  </span>
+                  <X className="h-3.5 w-3.5 shrink-0" />
+                </button>
+              )}
             </p>
             <div className="flex gap-2">{[-1, -5].map((d) => qtyButton(d, 'out'))}</div>
           </div>
@@ -374,6 +396,9 @@ export default function KioskDashboard() {
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [selected, setSelected] = useState(null);
+  const [checkout, setCheckout] = useState(null); // { mode: 'out' | 'in', delta }
+  const [session, setSession] = useState(null); //   { personName, reason, orderRef, note } of the last take-out
+  const [choices, setChoices] = useState({ reasons: [], people: [], orders: [] });
   const [busy, setBusy] = useState(null);
   const [numpadOpen, setNumpadOpen] = useState(false);
   const [showKeyboard, setShowKeyboard] = useState(false);
@@ -415,6 +440,19 @@ export default function KioskDashboard() {
       if (seq === requestSeq.current) setLoading(false);
     }
   }, [activeCategory, debouncedSearch]);
+
+  const loadChoices = useCallback(async () => {
+    try {
+      const { data } = await api.get('/kiosk/reasons');
+      setChoices(data);
+    } catch {
+      /* keep the previous lists */
+    }
+  }, []);
+
+  useEffect(() => {
+    loadChoices();
+  }, [loadChoices]);
 
   const loadMeta = useCallback(async () => {
     try {
@@ -482,12 +520,11 @@ export default function KioskDashboard() {
     } else if (msg.type === 'reorder_alert' && msg.payload?.reorder) {
       // Sent once when a stock change takes an item down to its reorder level.
       const { device, reorder } = msg.payload;
-      const cost = reorder.orderCostUsd != null ? ` (~$${reorder.orderCostUsd.toLocaleString()})` : '';
       showToast({
         tone: 'error',
         text: reorder.outOfStock
-          ? `Order now: ${device.deviceName} is OUT OF STOCK. Suggested order ${reorder.suggestedOrderQty}${cost}`
-          : `Reorder needed: ${device.deviceName} - ${reorder.quantity} left (reorder level ${reorder.reorderLevel}). Suggested order ${reorder.suggestedOrderQty}${cost}`,
+          ? `${device.deviceName} is now OUT OF STOCK - procurement has been flagged`
+          : `${device.deviceName} is running low: ${reorder.quantity} left (reorder level ${reorder.reorderLevel})`,
       });
     } else if (msg.type === 'inventory_import') {
       loadDevices();
@@ -551,6 +588,8 @@ export default function KioskDashboard() {
       clearTimeout(timer);
       timer = setTimeout(() => {
         setSelected(null);
+        setCheckout(null);
+        setSession(null);
         setNumpadOpen(false);
         setShowKeyboard(false);
         setSearch('');
@@ -574,7 +613,21 @@ export default function KioskDashboard() {
       try {
         const { data } = await api.patch(`/kiosk/devices/${device.id}/stock`, body);
         if (data.device) applyDevice(data.device, data.log);
-        const undo = allowUndo && data.changed && body.delta ? () => sendUpdate(data.device, { delta: -body.delta, note: 'Undo from kiosk' }, 'undo') : null;
+        const undo =
+          allowUndo && data.changed && body.delta
+            ? () =>
+                sendUpdate(
+                  data.device,
+                  {
+                    delta: -body.delta,
+                    personName: body.personName,
+                    orderRef: body.orderRef,
+                    reason: body.delta < 0 && body.reason ? body.reason : 'correction',
+                    note: 'Undo from kiosk',
+                  },
+                  'undo'
+                )
+            : null;
         showToast({ tone: 'success', text: data.message, undo });
         return data;
       } catch (err) {
@@ -588,11 +641,25 @@ export default function KioskDashboard() {
     [applyDevice, showToast]
   );
 
-  const onDelta = (delta) => selected && sendUpdate(selected, { delta }, `delta:${delta}`, { allowUndo: true });
-  const onStatus = (status) => selected && sendUpdate(selected, { status }, `status:${status}`);
+  // -1 / -5 / +1 / +5 open the checkout: who is taking it and for which order (returns: order optional).
+  const onDelta = (delta) => {
+    if (!selected) return;
+    loadChoices();
+    setCheckout({ mode: delta < 0 ? 'out' : 'in', delta });
+  };
+  const confirmCheckout = async (ctx) => {
+    if (!selected || !checkout) return;
+    const result = await sendUpdate(selected, { delta: checkout.delta, ...ctx }, `delta:${checkout.delta}`, { allowUndo: true });
+    if (result) {
+      // Remember who / which order, so the next items for the same order only need the confirm tap.
+      setSession((prev) => (checkout.mode === 'out' ? ctx : { ...(prev || {}), personName: ctx.personName }));
+      setCheckout(null);
+    }
+  };
+  const onStatus = (status) => selected && sendUpdate(selected, { status, personName: session?.personName }, `status:${status}`);
   const onExact = async (quantity) => {
     if (!selected) return;
-    const result = await sendUpdate(selected, { quantity }, 'exact');
+    const result = await sendUpdate(selected, { quantity, personName: session?.personName }, 'exact');
     if (result) setNumpadOpen(false);
   };
 
@@ -814,6 +881,8 @@ export default function KioskDashboard() {
         <ActionSheet
           device={selected}
           busy={busy}
+          session={session}
+          onEndSession={() => setSession(null)}
           onClose={() => {
             setSelected(null);
             setNumpadOpen(false);
@@ -824,6 +893,19 @@ export default function KioskDashboard() {
             setToast(null);
             setNumpadOpen(true);
           }}
+        />
+      )}
+
+      {checkout && selected && (
+        <CheckoutSheet
+          mode={checkout.mode}
+          device={selected}
+          quantity={Math.abs(checkout.delta)}
+          choices={choices}
+          initial={session}
+          busy={Boolean(busy)}
+          onCancel={() => setCheckout(null)}
+          onConfirm={confirmCheckout}
         />
       )}
 

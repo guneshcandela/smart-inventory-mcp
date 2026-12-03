@@ -24,15 +24,13 @@ const DEMO = {
 
 const INTERFACES = [
   {
-    id: 'employee',
-    title: 'Employee PC UI',
-    subtitle: 'Ask in plain English · FastMCP',
+    id: 'engineer',
+    title: 'Engineer portal',
     icon: Monitor,
   },
   {
     id: 'kiosk',
-    title: 'Pi Kiosk UI',
-    subtitle: '7" touchscreen · REST + WebSocket',
+    title: 'Inventory kiosk',
     icon: Tablet,
   },
 ];
@@ -44,9 +42,9 @@ export default function LoginPage() {
   const [params] = useSearchParams();
 
   const fromPath = location.state?.from;
-  const initialUi = params.get('ui') || (fromPath === '/kiosk' ? 'kiosk' : fromPath === '/employee' ? 'employee' : preferredUi);
+  const initialUi = params.get('ui') || (fromPath === '/kiosk' ? 'kiosk' : fromPath?.startsWith('/engineer') ? 'engineer' : preferredUi);
 
-  const [ui, setUi] = useState(initialUi === 'kiosk' ? 'kiosk' : 'employee');
+  const [ui, setUi] = useState(initialUi === 'kiosk' ? 'kiosk' : 'engineer');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -58,7 +56,7 @@ export default function LoginPage() {
   }, [email, password]);
 
   if (!checking && isAuthenticated && !busy) {
-    return <Navigate to={ui === 'kiosk' ? '/kiosk' : '/employee'} replace />;
+    return <Navigate to={ui === 'kiosk' ? '/kiosk' : fromPath?.startsWith('/engineer') ? fromPath : '/engineer'} replace />;
   }
 
   async function doLogin(credentials, source) {
@@ -67,7 +65,7 @@ export default function LoginPage() {
     try {
       await login(credentials.email.trim(), credentials.password);
       setPreferredUi(ui);
-      navigate(ui === 'kiosk' ? '/kiosk' : '/employee', { replace: true });
+      navigate(ui === 'kiosk' ? '/kiosk' : fromPath?.startsWith('/engineer') ? fromPath : '/engineer', { replace: true });
     } catch (err) {
       setError(apiError(err, 'Login failed'));
       setBusy(null);
@@ -95,7 +93,6 @@ export default function LoginPage() {
           </div>
           <div>
             <p className="text-lg font-bold">Smart Inventory</p>
-            <p className="text-xs text-brand-200">Inventory room · Claude · MCP</p>
           </div>
         </div>
 
@@ -107,10 +104,9 @@ export default function LoginPage() {
           </h1>
           <div className="space-y-3 text-sm">
             {[
-              { icon: Monitor, title: 'Employee PCs', text: 'Prompt bar → FastMCP server over HTTPS → read-only tools' },
-              { icon: Tablet, title: 'Raspberry Pi kiosk', text: 'Touch stock updates → REST + live WebSocket feed' },
-              { icon: Zap, title: 'Claude (web · mobile · desktop)', text: 'MCP over HTTPS via Cloudflare Tunnel / Tailscale' },
-              { icon: Server, title: 'Inventory Backend', text: 'Express · MongoDB · Excel ingestion · audit log' },
+              { icon: Monitor, title: 'Engineer portal'},
+              { icon: Tablet, title: 'KIOSK' },
+              
             ].map(({ icon: Icon, title, text }) => (
               <div key={title} className="flex items-start gap-3 rounded-2xl bg-white/5 p-4 ring-1 ring-white/10">
                 <Icon className="mt-0.5 h-5 w-5 shrink-0 text-brand-200" />
@@ -211,10 +207,11 @@ export default function LoginPage() {
 
             <button type="submit" disabled={Boolean(busy)} className="btn-primary min-h-[52px] w-full text-base">
               {busy === 'form' ? <LoaderCircle className="h-5 w-5 animate-spin" /> : null}
-              Sign in to {ui === 'kiosk' ? 'Kiosk' : 'Employee UI'}
+              Sign in to {ui === 'kiosk' ? 'Kiosk' : 'Engineer portal'}
             </button>
           </form>
 
+          {/*
           <div className="my-4 flex items-center gap-3 text-[11px] font-semibold uppercase tracking-wider text-slate-400 [@media(max-height:540px)]:my-2.5">
             <span className="h-px flex-1 bg-slate-200" />
             One-click demo
@@ -238,12 +235,13 @@ export default function LoginPage() {
               className="flex min-h-[56px] items-center justify-center gap-2 rounded-2xl bg-brand-50 px-3 text-sm font-bold text-brand-700 ring-1 ring-brand-200 transition hover:bg-brand-100 active:scale-[0.98] disabled:opacity-50"
             >
               {busy === 'user' ? <LoaderCircle className="h-5 w-5 animate-spin" /> : <User className="h-5 w-5" />}
-              Demo Employee
+              Demo Engineer
             </button>
           </div>
           <p className="mt-3 text-center text-[11px] text-slate-400 [@media(max-height:540px)]:mt-2">
             admin@company.com / Admin@123 · employee@company.com / User@123
           </p>
+          */}
         </div>
       </main>
     </div>

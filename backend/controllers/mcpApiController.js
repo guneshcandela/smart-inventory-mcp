@@ -80,9 +80,23 @@ async function getStock(req, res) {
   });
 }
 
-/** GET /api/mcp/devices?search=&category=&status=&location=&lowStock=&limit= */
+/**
+ * GET /api/mcp/devices?search=&category=&status=&location=&lowStock=&limit=
+ * GET /api/mcp/devices?unitIds=A,B,C  - exact items in the given order (the detail cards under a Claude answer),
+ *                                        each with its reorder suggestion.
+ */
 async function searchDevices(req, res) {
   const limit = clampInt(req.query.limit, 25, 1, 200);
+  if (req.query.unitIds) {
+    const ids = String(req.query.unitIds).split(',').map((s) => s.trim()).filter(Boolean).slice(0, limit);
+    const docs = await Device.find({
+      $or: [{ unitId: { $in: ids } }, ...ids.filter((i) => /^[a-f0-9]{24}$/i.test(i)).map((i) => ({ _id: i }))],
+    });
+    const rank = new Map(ids.map((id, i) => [id.toLowerCase(), i]));
+    const pos = (d) => rank.get(String(d.unitId).toLowerCase()) ?? rank.get(String(d._id)) ?? ids.length;
+    const list = docs.sort((a, b) => pos(a) - pos(b)).map((d) => ({ ...toPublic(d), reorder: reorderInfo(d) }));
+    return res.json({ unitIds: ids, total: list.length, count: list.length, ...aggregateStock(list), devices: list });
+  }
   const filters = {
     search: req.query.search || '',
     category: req.query.category || '',

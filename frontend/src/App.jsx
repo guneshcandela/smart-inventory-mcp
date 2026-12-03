@@ -1,26 +1,26 @@
 import { Navigate, Route, Routes } from 'react-router-dom';
 import ProtectedRoute from './components/ProtectedRoute';
-import { useAuth } from './context/AuthContext';
+import LandingPage from './pages/LandingPage';
 import LoginPage from './pages/LoginPage';
-import EmployeeQueryUI from './pages/EmployeeQueryUI';
+import EngineerPortal from './pages/EngineerPortal';
 import KioskDashboard from './pages/KioskDashboard';
 
-function HomeRedirect() {
-  const { isAuthenticated, checking, preferredUi } = useAuth();
-  if (checking) return null;
-  if (!isAuthenticated) return <Navigate to="/login" replace />;
-  return <Navigate to={preferredUi === 'kiosk' ? '/kiosk' : '/employee'} replace />;
-}
-
+/**
+ * One app, two portals:
+ *   /            public landing page (pick a portal, connector info)
+ *   /engineer/*  Engineer portal for PCs: Ask Claude · Dashboard · Connect Claude
+ *   /kiosk       Raspberry Pi 7" touchscreen kiosk
+ */
 export default function App() {
   return (
     <Routes>
+      <Route path="/" element={<LandingPage />} />
       <Route path="/login" element={<LoginPage />} />
       <Route
-        path="/employee"
+        path="/engineer/*"
         element={
           <ProtectedRoute roles={['admin', 'user']}>
-            <EmployeeQueryUI />
+            <EngineerPortal />
           </ProtectedRoute>
         }
       />
@@ -32,7 +32,9 @@ export default function App() {
           </ProtectedRoute>
         }
       />
-      <Route path="*" element={<HomeRedirect />} />
+      {/* Old links to the employee page keep working */}
+      <Route path="/employee/*" element={<Navigate to="/engineer" replace />} />
+      <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
   );
 }

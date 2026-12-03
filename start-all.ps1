@@ -50,6 +50,6 @@ Start-InventoryService 'MCP server' $mcpPort "$root\mcp-server" "& '$python' ser
 Start-InventoryService 'Web UI' 5173 "$root\frontend" 'npm run dev'
 
 Write-Host ''
-Write-Host "Web UI     : http://localhost:5173  (employees: /employee)"
+Write-Host "Web UI     : http://localhost:5173  (engineers: /engineer   kiosk: /kiosk)"
 Write-Host "Backend    : http://localhost:$backendPort/api/health"
 Write-Host "MCP server : http://localhost:$mcpPort/health   (Claude: http://localhost:$mcpPort/mcp)"
